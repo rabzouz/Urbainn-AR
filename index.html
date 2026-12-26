@@ -379,6 +379,8 @@
 
     /* ===== BOTTOM SHEET ===== */
     .sheet{
+      display: flex;
+      flex-direction: column;
       position: fixed;
       left: 0; right: 0; bottom: 0;
       z-index: 50;
@@ -496,8 +498,10 @@
 
     /* ===== SHEET CONTENT ===== */
     .sheetContent{
-      height: calc(100% - 140px);
+      flex: 1 1 auto;
+      min-height: 0;
       overflow: auto;
+      touch-action: pan-y;
       padding: 10px 16px calc(20px + var(--safe-bottom));
       scrollbar-width: thin;
       scrollbar-color: rgba(110,231,255,0.20) transparent;
@@ -595,6 +599,19 @@
       -webkit-overflow-scrolling: touch;
     }
     #videoCardRow:empty { display: none; }
+    .sheetHeader, .chipRow, #videoCardRow { flex: 0 0 auto; }
+    .sheetHeader { user-select: none; -webkit-user-select: none; }
+    .chipRow, #videoCardRow { touch-action: pan-x; }
+
+    /* Appareil sans AR : lecture simple de la vidéo en plein écran */
+    body.no-ar #video{
+      width: 100% !important;
+      height: 100% !important;
+      opacity: 1 !important;
+      object-fit: contain;
+      z-index: 0;
+    }
+    body.no-ar .ar-start{ display: none !important; }
     #videoCardRow::-webkit-scrollbar { display: none; }
 
     .video-card {
@@ -851,16 +868,31 @@
 
     scrim.addEventListener('click', () => setExpanded(false));
 
-    let startY = 0;
+    // Pas de setPointerCapture ici : il redirige les clics vers le panneau
+    // et rend inactifs les boutons, onglets et vidéos.
+    let dragStartY = null;
+    let justDragged = false;
     sheet.addEventListener('pointerdown', (e) => {
-      startY = e.clientY;
-      sheet.setPointerCapture(e.pointerId);
+      justDragged = false;
+      dragStartY = e.target.closest('.sheetContent') ? null : e.clientY;
     });
-    sheet.addEventListener('pointerup', (e) => {
-      const dy = e.clientY - startY;
-      if (dy < -30) setExpanded(true);
-      if (dy > 30) setExpanded(false);
+    window.addEventListener('pointerup', (e) => {
+      if (dragStartY === null) return;
+      const dy = e.clientY - dragStartY;
+      dragStartY = null;
+      if (Math.abs(dy) <= 30) return;
+      justDragged = true;
+      window.setTimeout(() => { justDragged = false; }, 300);
+      setExpanded(dy < 0);
     });
+    window.addEventListener('pointercancel', () => { dragStartY = null; });
+    // Un glissement ne doit pas compter en plus comme un clic
+    sheet.addEventListener('click', (e) => {
+      if (!justDragged) return;
+      justDragged = false;
+      e.stopPropagation();
+      e.preventDefault();
+    }, true);
 
     document.querySelectorAll('.chip').forEach((chip) => {
       chip.addEventListener('click', () => {
@@ -874,7 +906,8 @@
           subtitle.textContent = "Volume: glisse sur le bord gauche pour afficher la barre.";
           setExpanded(true);
         } else {
-          subtitle.textContent = "Sélectionnez une vidéo, puis Start AR.";
+          subtitle.textContent = arUnavailable ? "Sélectionnez une vidéo." : "Sélectionnez une vidéo, puis Start AR.";
+          showTab(tab);
         }
       });
     });
@@ -983,6 +1016,7 @@
 
       if (!window.videos || window.videos.length === 0) {
         empty.style.display = 'block';
+        populateVideoCards();
         return;
       }
       empty.style.display = 'none';
@@ -1100,7 +1134,7 @@
     }
 
     async function tryPlayWithCurrentVolume(){
-      if (!videoElement) return;
+      if (!videoElement || !loadedUrl) return;
 
       // Applique le volume réel (interaction utilisateur requise pour démuater)
       const vol = parseFloat(volumeSlider?.value || '1');
@@ -1141,11 +1175,11 @@
         const jsonStr = decodeBase64UrlToUtf8(payloadStr);
         const data = JSON.parse(jsonStr);
 
-        const vids = Array.isArray(data?.videos) ? data.videos : [];
+        // On écarte d'abord les vidéos sans adresse pour garder les listes alignées
+        const urlOf = v => String(v?.url || v?.videoUrl || "").trim();
+        const vids = (Array.isArray(data?.videos) ? data.videos : []).filter(v => urlOf(v).length > 0);
 
-        const urls = vids
-          .map(v => (v?.url || v?.videoUrl || "").trim())
-          .filter(u => u.length > 0);
+        const urls = vids.map(urlOf);
 
         const u = vids.map(v => (v?.username || v?.user || "").trim());
         const t = vids.map(v => Number(v?.timestamp || v?.publishedAt || 0));
@@ -1259,49 +1293,162 @@
       updateNavButtonsState();
     }
 
-    // ===== NEARBY VIDEOS FROM SUPABASE =====
+    // ===== VIDEOS FROM SUPABASE =====
+    const NEARBY_RADIUS_M = 5000;
+    const MAX_VIDEOS = 10;      // au-delà, risque de blocage sur mobile
+    let activeTab = 'near';
+    let nearList = null;        // { items, gps } : vidéos du lien, sinon vidéos proches
+    let loadedUrl = null;       // vidéo actuellement dans le lecteur
+
+    function setEmptyMessage(text){
+      document.getElementById('emptyState').textContent = text;
+    }
+
+    // user_id peut être un identifiant technique : on ne l'affiche pas comme pseudo
+    function displayName(userId){
+      const id = String(userId || '').trim();
+      const technical = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id) || /^[A-Za-z0-9]{20,}$/.test(id);
+      return (!id || technical) ? 'UrbainAR' : id;
+    }
+
+    async function fetchVideos(filters, limit){
+      const resp = await fetch(
+        SUPABASE_URL + '/rest/v1/videos?select=video_url,user_id,latitude,longitude,like_count,view_count,created_at'
+          + filters + '&order=created_at.desc&limit=' + limit,
+        { headers: { 'apikey': SUPABASE_ANON, 'Authorization': 'Bearer ' + SUPABASE_ANON } }
+      );
+      if (!resp.ok) throw new Error('Supabase HTTP ' + resp.status);
+      const rows = await resp.json();
+      return rows.filter(v => v.video_url).map(v => ({
+        url: v.video_url,
+        username: displayName(v.user_id),
+        timestamp: new Date(v.created_at).getTime(),
+        likes: Number(v.like_count) || 0,
+        views: Number(v.view_count) || 0,
+        lat: v.latitude,
+        lng: v.longitude
+      }));
+    }
+
+    function currentItems(){
+      return window.videos.map((url, i) => ({
+        url, username: usernames[i], timestamp: timestamps[i],
+        likes: likesList[i], views: viewsList[i],
+        lat: videoLats[i] ?? null, lng: videoLngs[i] ?? null
+      }));
+    }
+
+    // Remplace la liste ; la vidéo en cours continue si elle en fait partie
+    function applyVideoList(items, gps = false){
+      window.videos = items.map(v => v.url);
+      usernames  = items.map(v => v.username);
+      timestamps = items.map(v => v.timestamp);
+      likesList  = items.map(v => v.likes);
+      viewsList  = items.map(v => v.views);
+      videoLats  = items.map(v => v.lat);
+      videoLngs  = items.map(v => v.lng);
+      gpsMode = gps;
+
+      const playing = window.videos.indexOf(loadedUrl);
+      currentIndex = Math.max(playing, 0);
+      populateSheetFromVideos();
+      updateNavButtonsState();
+
+      if (items.length === 0) return;
+      if (playing >= 0) {
+        updateHud(playing);
+      } else {
+        loadVideo(0);
+        playCurrentVideo();
+      }
+    }
+
+    async function showTab(tab){
+      if (tab === activeTab) return;
+      if (gpsMode && boardGroups.length > 0) {
+        toast("Quitte l'AR pour changer de liste.");
+        return;
+      }
+      if (activeTab === 'near' && window.videos.length > 0) {
+        nearList = { items: currentItems(), gps: gpsMode };
+      }
+      activeTab = tab;
+
+      if (tab === 'near') {
+        if (nearList) applyVideoList(nearList.items, nearList.gps);
+        else { applyVideoList([]); loadNearbyVideosFromSupabase(); }
+        return;
+      }
+      try {
+        const items = await fetchVideos('', MAX_VIDEOS);
+        if (activeTab !== 'all') return;
+        if (items.length === 0) setEmptyMessage("Aucune vidéo publiée pour le moment.");
+        applyVideoList(items);
+      } catch (e) {
+        console.warn('All videos error:', e);
+        activeTab = 'near';
+        document.querySelectorAll('.chip').forEach(c => c.classList.toggle('active', c.dataset.tab === 'near'));
+        toast("Serveur indisponible. Réessaie plus tard.", 2800);
+      }
+    }
+
     function loadNearbyVideosFromSupabase(){
-      if (!navigator.geolocation) return;
+      if (!navigator.geolocation) {
+        setEmptyMessage("Localisation indisponible. Ouvre l'onglet « Toutes ».");
+        return;
+      }
+      setEmptyMessage("Recherche des vidéos proches…");
       navigator.geolocation.getCurrentPosition(
         async (position) => {
           try {
-            const uLat = position.coords.latitude;
-            const uLng = position.coords.longitude;
-            const resp = await fetch(
-              SUPABASE_URL + '/rest/v1/videos?select=video_url,user_id,latitude,longitude,like_count,view_count,created_at&order=created_at.desc&limit=10',
-              { headers: { 'apikey': SUPABASE_ANON, 'Authorization': 'Bearer ' + SUPABASE_ANON } }
+            userLat = position.coords.latitude;
+            userLng = position.coords.longitude;
+            // Le serveur filtre par zone, puis on affine à la distance réelle
+            const dLat = NEARBY_RADIUS_M / 111000;
+            const dLng = dLat / Math.max(Math.cos(userLat * Math.PI / 180), 0.01);
+            const found = await fetchVideos(
+              '&latitude=gte.' + (userLat - dLat) + '&latitude=lte.' + (userLat + dLat) +
+              '&longitude=gte.' + (userLng - dLng) + '&longitude=lte.' + (userLng + dLng), 100
             );
-            if (!resp.ok) return;
-            const data = await resp.json();
-            if (!Array.isArray(data) || data.length === 0) return;
-            const nearby = data.filter(v =>
-              v.latitude && v.longitude &&
-              haversineDistance(uLat, uLng, v.latitude, v.longitude) <= 5000
-            );
-            if (nearby.length === 0) return;
-            window.videos = nearby.map(v => v.video_url);
-            usernames  = nearby.map(v => v.user_id || 'UrbainAR');
-            likesList  = nearby.map(v => Number(v.like_count) || 0);
-            viewsList  = nearby.map(v => Number(v.view_count) || 0);
-            timestamps = nearby.map(v => new Date(v.created_at).getTime());
-            videoLats  = nearby.map(v => v.latitude);
-            videoLngs  = nearby.map(v => v.longitude);
-            userLat = uLat;
-            userLng = uLng;
-            gpsMode = false;
-            const countEl = document.getElementById('video-count');
-            if (countEl) countEl.textContent = 'Vidéo 1/' + window.videos.length;
-            updateNavButtonsState();
-            populateSheetFromVideos();
-            loadVideo(0);
-            playCurrentVideo();
-            const n = window.videos.length;
+            const items = found
+              .map(v => ({ v, d: haversineDistance(userLat, userLng, v.lat, v.lng) }))
+              .filter(o => o.d <= NEARBY_RADIUS_M)
+              .sort((a, b) => a.d - b.d)
+              .slice(0, MAX_VIDEOS)
+              .map(o => o.v);
+
+            if (items.length > 0) nearList = { items, gps: false };
+            if (activeTab !== 'near') return;
+            if (items.length === 0) {
+              setEmptyMessage("Aucune vidéo à moins de 5 km. Ouvre l'onglet « Toutes ».");
+              return;
+            }
+            applyVideoList(items);
+            const n = items.length;
             toast('📍 ' + n + ' vidéo' + (n > 1 ? 's' : '') + ' à proximité !', 2800);
-          } catch(e){ console.warn('Nearby videos error:', e); }
+          } catch(e){
+            console.warn('Nearby videos error:', e);
+            setEmptyMessage("Serveur indisponible. Réessaie plus tard.");
+            toast("Serveur indisponible. Réessaie plus tard.", 2800);
+          }
         },
-        () => {},
+        () => { setEmptyMessage("Autorise la localisation pour voir les vidéos proches, ou ouvre l'onglet « Toutes »."); },
         { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
       );
+    }
+
+    // ===== APPAREIL SANS AR =====
+    let arUnavailable = false;
+    async function detectArSupport(){
+      let ok = false;
+      try { ok = !!navigator.xr && await navigator.xr.isSessionSupported('immersive-ar'); } catch (_) {}
+      arUnavailable = !ok;
+      document.body.classList.toggle('no-ar', arUnavailable);
+      if (arUnavailable) {
+        document.getElementById('sheetSubtitle').textContent = "Sélectionnez une vidéo.";
+        document.getElementById('video-meta').textContent =
+          "AR non disponible ici (utilise Chrome sur Android) : lecture simple.";
+      }
     }
 
     function init() {
@@ -1335,7 +1482,15 @@
         optionalFeatures: ['dom-overlay', 'dom-overlay-for-handheld-ar'],
         domOverlay: { root: overlayRoot }
       });
+      arButton.classList.add('ar-start');
       document.body.appendChild(arButton);
+
+      // Toucher un bouton de l'interface en AR ne doit pas déplacer le panneau
+      overlayRoot.addEventListener('beforexrselect', (e) => {
+        if (!e.target.closest('.ui')) return;
+        e.preventDefault();
+        revealChrome();
+      });
 
       renderer.xr.addEventListener('sessionstart', async () => {
         setExpanded(false);
@@ -1402,8 +1557,9 @@
       window.addEventListener('touchend',  _resumeOnce);
       window.addEventListener('click',     _resumeOnce);
 
-      // Fetch nearby videos from Supabase in background
-      loadNearbyVideosFromSupabase();
+      // Vidéos proches seulement si le lien n'en demande pas de précises
+      if (window.videos.length === 0) loadNearbyVideosFromSupabase();
+      detectArSupport();
     }
 
     function onWindowResize(){
@@ -1578,6 +1734,7 @@
       gpsMode = true;
       toast('▶️ ' + n + ' vidéos placées !', 2000);
     }
+    const BOARD_HALF_HEIGHT = 1.1; // moitié du cadre (2,2 m)
     function createBoardIfNeeded(){
       if (boardGroup) return;
 
@@ -1661,7 +1818,7 @@
       });
       groundPlane = new THREE.Mesh(groundGeo, groundMat);
       groundPlane.rotation.x = -Math.PI / 2;
-      groundPlane.position.set(0, -frameHeight / 2 - 0.05, 0);
+      groundPlane.position.set(0, -BOARD_HALF_HEIGHT + 0.01, 0);
       boardGroup.add(groundPlane);
 
       // Video plane
@@ -1762,6 +1919,7 @@
 
       createBoardIfNeeded();
       boardGroup.position.setFromMatrixPosition(reticle.matrix);
+      boardGroup.position.y += BOARD_HALF_HEIGHT; // pose le bas du cadre sur le sol
 
       const camPos = new THREE.Vector3();
       camera.getWorldPosition(camPos);
@@ -1958,6 +2116,7 @@
       currentIndex = index;
 
       const url = window.videos[index];
+      loadedUrl = url;
       videoElement.src = url;
 
       // Démarrer muted pour contourner la politique d'autoplay du navigateur.
@@ -1967,8 +2126,12 @@
 
       setLoading(true);
       videoElement.load();
+      updateHud(index);
+    }
+    window.loadVideo = loadVideo;
 
-      // HUD — username, date, likes, vues
+    // HUD — username, date, likes, vues
+    function updateHud(index){
       document.getElementById('video-username').textContent = usernames[index] || 'UrbainAR';
       document.getElementById('video-date').textContent    = formatPublishedAt(index);
       document.getElementById('video-likes').textContent   = formatCount(likesList[index] ?? 0);
@@ -1984,7 +2147,6 @@
       updateNavButtonsState();
       syncCardHighlight(index);
     }
-    window.loadVideo = loadVideo;
 
     function updateNavButtonsState(){
       const btnPrev = document.getElementById('btn-prev');
@@ -2091,13 +2253,7 @@
       renderer.render(scene, camera);
     }
 
-    if (!('xr' in navigator)) {
-      document.getElementById('video-meta').textContent =
-        "WebXR AR non supporté sur ce navigateur (ouvre dans Chrome Android).";
-      console.error("navigator.xr non disponible");
-    } else {
-      init();
-    }
+    init();
   </script>
 </body>
 </html>
