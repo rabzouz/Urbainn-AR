@@ -316,7 +316,7 @@
     const SUPABASE_URL  = 'https://tcsqjgoxeykqmsmqusna.supabase.co';
     const SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRjc3FqZ294ZXlrcW1zbXF1c25hIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjM3OTkxMjgsImV4cCI6MjA3OTM3NTEyOH0.uD_cFBkfpTjCyseyKKh-Dn2xqq1DDVKfLBV40Hhdpf0';
     const ASSETS = SUPABASE_URL + '/storage/v1/object/public/urbainar-assets/';
-    const NEARBY_RADIUS_M = 5000;
+    const NEARBY_RADIUS_M = 20;   // plus l'erreur du GPS, voir loadNearby
     const MAX_VIDEOS = 10;        // au-delà, risque de blocage sur mobile
     const VIEW_AFTER_S = 3;       // durée regardée avant de compter une vue
     const BOARD_HALF_HEIGHT = 1.1; // moitié du cadre (2,2 m)
@@ -333,6 +333,7 @@
     let userLat = null, userLng = null;
     let activeTab = 'near';
     let nearList = null;     // { items, gps } : vidéos du lien, sinon vidéos proches
+    let nearFound = false;   // la liste « Proches » vient du GPS, pas du lien
     let arSupported = null;
     let volume = 1;
     let wantPlay = true;     // faux quand l'utilisateur a mis en pause
@@ -710,7 +711,8 @@
       listTab = tab;
 
       if (tab === 'near') {
-        if (nearList) applyList(nearList.items, nearList.gps);
+        // Une liste trouvée par GPS est refaite : on a pu marcher depuis
+        if (nearList && !nearFound) applyList(nearList.items, nearList.gps);
         else { applyList([]); loadNearby(); }
         return;
       }
@@ -761,20 +763,23 @@
           userLat = pos.coords.latitude;
           userLng = pos.coords.longitude;
           // Le serveur filtre par zone, puis on affine à la distance réelle
-          const dLat = NEARBY_RADIUS_M / 111000;
+          // Le GPS se trompe de quelques mètres : on l'ajoute, sans dépasser 20 m de plus
+          const reach = NEARBY_RADIUS_M + Math.min(pos.coords.accuracy || 0, 20);
+          const dLat = reach / 111000;
           const dLng = dLat / Math.max(Math.cos(userLat * Math.PI / 180), 0.01);
           const found = await fetchVideos(
             '&latitude=gte.' + (userLat - dLat) + '&latitude=lte.' + (userLat + dLat) +
             '&longitude=gte.' + (userLng - dLng) + '&longitude=lte.' + (userLng + dLng), 100);
           const near = found
             .map(v => ({ v, d: haversineDistance(userLat, userLng, v.lat, v.lng) }))
-            .filter(o => o.d <= NEARBY_RADIUS_M)
+            .filter(o => o.d <= reach)
             .sort((a, b) => a.d - b.d)
             .slice(0, MAX_VIDEOS)
             .map(o => o.v);
+          nearFound = true;
           if (near.length) nearList = { items: near, gps: false };
           if (listTab !== 'near') { refresh(); return; }
-          if (!near.length) { fail('Aucune vidéo à moins de 5 km. Ouvre « Récentes ».'); return; }
+          if (!near.length) { fail('Aucune vidéo à moins de 20 m. Ouvre « Récentes ».'); return; }
           applyList(near);
           toast(near.length > 1 ? near.length + ' vidéos près de toi' : '1 vidéo près de toi', 2600);
         } catch (e) {
@@ -782,7 +787,7 @@
           fail('Serveur indisponible. Réessaie plus tard.');
         }
       }, () => fail('Autorise la localisation pour voir les vidéos proches, ou ouvre « Récentes ».'),
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 });
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 });
     }
 
     // ===== LECTURE =====
