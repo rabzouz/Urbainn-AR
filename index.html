@@ -301,6 +301,7 @@
         <div id="list"></div>
         <dl id="help" hidden>
           <dt>Placer une vidéo</dt><dd>Touche « Voir en AR », vise le sol, puis touche l'écran quand le cercle apparaît.</dd>
+          <dt>Vidéos du lieu</dt><dd>Ouvertes depuis l'app, les vidéos sont à l'endroit de leur publication. Suis la flèche et marche vers elles.</dd>
           <dt>Aimer</dt><dd>Touche le cœur, ou touche deux fois la vidéo.</dd>
           <dt>Effets</dt><dd>Néon, Holo, Étincelles ou Aucun : ton choix est gardé.</dd>
           <dt>En AR</dt><dd>Les boutons se cachent après quelques secondes. Touche l'écran pour les revoir.</dd>
@@ -320,6 +321,8 @@
     const MAX_VIDEOS = 10;        // au-delà, risque de blocage sur mobile
     const VIEW_AFTER_S = 3;       // durée regardée avant de compter une vue
     const BOARD_HALF_HEIGHT = 1.1; // moitié du cadre (2,2 m)
+    const GAP_M = 4;              // écart minimum entre deux vidéos publiées au même endroit
+    const SIGHT_M = 60;           // au-delà, une vidéo géolocalisée n'est plus affichée en AR
     const EFFECTS = { neon: 'Néon', holo: 'Holo', spark: 'Étincelles', none: 'Aucun' };
     const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -341,7 +344,6 @@
     let scene, camera, renderer, reticle, hitTestSource = null, noHitFrames = 0;
     let board = null;        // cadre posé au sol
     let gpsBoards = [];      // un cadre par vidéo en mode GPS
-    let compassHeading = 0, arStartHeading = 0;
     const presenting = () => !!renderer?.xr.isPresenting;
 
     // Le stockage local peut être bloqué (navigation privée)
@@ -420,18 +422,36 @@
       return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
     }
 
-    function gpsToArXYZ(videoLat, videoLng){
-      if (userLat === null || userLng === null) return { x: 0, y: 1.3, z: -3, dist: 0 };
-      const dist = haversineDistance(userLat, userLng, videoLat, videoLng);
-      const bearing = getBearingDeg(userLat, userLng, videoLat, videoLng);
-      const relAngle = (bearing - arStartHeading) * Math.PI / 180;
-      const d = 3 + Math.min(dist, 500) / 500 * 4;
-      return {
-        x: d * Math.sin(relAngle),
-        y: 1.3,
-        z: -d * Math.cos(relAngle),
-        dist: Math.round(dist)
-      };
+    // Mètres vers l'est et vers le nord, depuis un point de référence
+    function toMetres(ref, lat, lng){
+      const k = Math.PI / 180 * 6371000;
+      return { e: (lng - ref.lng) * k * Math.cos(ref.lat * Math.PI / 180), n: (lat - ref.lat) * k };
+    }
+
+    // Écarte seulement les points trop proches ; les autres gardent leur vraie place.
+    // me : position de l'utilisateur, pour ne pas poser une vidéo sur lui
+    function spread(points, me){
+      const out = points.map(p => ({ ...p }));
+      for (let pass = 0; pass < 300; pass++) {
+        let moved = false;
+        const push = (a, b, min, i, j) => {   // b null : a s'écarte d'un point fixe
+          const o = b || me;
+          let de = a.e - o.e, dn = a.n - o.n, d = Math.hypot(de, dn);
+          if (d >= min - 0.01) return;
+          if (d < 0.05) { const t = i * 2.4 + j; de = Math.cos(t); dn = Math.sin(t); d = 0; }
+          else { de /= d; dn /= d; }
+          const step = (min - d) / (b ? 2 : 1);
+          a.e += de * step; a.n += dn * step;
+          if (b) { b.e -= de * step; b.n -= dn * step; }
+          moved = true;
+        };
+        out.forEach((a, i) => {
+          for (let j = i + 1; j < out.length; j++) push(a, out[j], GAP_M, i, j);
+          if (me) push(a, null, 3, i, 0);
+        });
+        if (!moved) break;
+      }
+      return out;
     }
 
     // ===== VIDÉOS DU LIEN =====
@@ -1189,7 +1209,7 @@
         play();
         refresh();
         reveal();
-        if (gpsMode) { setupCompass(); setTimeout(placeGps, 600); }
+        if (gpsMode) startGps();
         else hint('Vise le sol et bouge doucement le téléphone');
       } catch (e) {
         console.warn('AR error:', e);
@@ -1201,6 +1221,8 @@
     function endAr(){
       hitTestSource = null;
       reticle.visible = false;
+      geo = null;
+      stopTracking();
       clearTimeout(reveal.t);
       overlay.classList.remove('immersive');
       hint('');
@@ -1247,64 +1269,166 @@
     }
 
     // ===== PLUSIEURS VIDÉOS PAR GPS =====
-    function setupCompass(){
-      if (typeof DeviceOrientationEvent !== 'undefined'
-          && typeof DeviceOrientationEvent.requestPermission === 'function') {
-        DeviceOrientationEvent.requestPermission()
-          .then(state => {
-            if (state === 'granted') {
-              window.addEventListener('deviceorientation', _onOrientation, true);
-            }
-          }).catch(() => {});
+    // Chaque vidéo est posée à sa position de publication. L'AR suit les pas de l'utilisateur ;
+    // le GPS et la boussole, moyennés, disent où se trouvent le nord et le point de départ.
+    let geo = null;          // repère de la session AR en cours
+    let watchId = null, lastFix = null, lastHeading = null, gpsRefused = false;
+
+    function startTracking(){
+      if (watchId !== null) return;
+      addEventListener('deviceorientationabsolute', onCompass);
+      gpsRefused = !navigator.geolocation;
+      if (gpsRefused) return;
+      watchId = navigator.geolocation.watchPosition(onFix, e => { gpsRefused = e.code === 1; },
+        { enableHighAccuracy: true, maximumAge: 1000 });
+    }
+    function stopTracking(){
+      removeEventListener('deviceorientationabsolute', onCompass);
+      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+    }
+
+    function onFix(pos){
+      const { latitude: lat, longitude: lng, accuracy } = pos.coords;
+      lastFix = { lat, lng, accuracy: Math.max(accuracy || 20, 3), at: performance.now() };
+      userLat = lat;
+      userLng = lng;
+      if (geo) addFix(lastFix);
+      else refresh();
+    }
+    function addFix(f){
+      const cam = camera.getWorldPosition(new THREE.Vector3());
+      geo.fixes.push({ ...toMetres(geo.ref, f.lat, f.lng), x: cam.x, z: cam.z, w: 1 / f.accuracy ** 2 });
+      if (geo.fixes.length > 30) geo.fixes.shift();
+    }
+
+    // Direction de la caméra arrière, même téléphone tenu droit (l'angle alpha seul serait faux)
+    function cameraHeading(alpha, beta, gamma){
+      const [a, b, g] = [alpha, beta, gamma].map(d => d * Math.PI / 180);
+      const east = -(Math.cos(a) * Math.sin(g) + Math.sin(a) * Math.sin(b) * Math.cos(g));
+      const north = -(Math.sin(a) * Math.sin(g) - Math.cos(a) * Math.sin(b) * Math.cos(g));
+      return Math.hypot(east, north) < 0.5 ? null : Math.atan2(east, north);   // vise trop le sol ou le ciel
+    }
+    function onCompass(e){
+      if (e.alpha === null) return;
+      const h = cameraHeading(e.alpha, e.beta, e.gamma);
+      if (h === null) return;
+      if (!geo) { lastHeading = { h, at: performance.now() }; return; }
+      const d = camera.getWorldDirection(new THREE.Vector3());
+      if (Math.hypot(d.x, d.z) < 0.5) return;
+      addHeading(h - Math.atan2(d.x, -d.z));
+    }
+    function addHeading(off){
+      geo.sin = geo.sin * 0.9995 + Math.sin(off);
+      geo.cos = geo.cos * 0.9995 + Math.cos(off);
+      geo.headings++;
+    }
+
+    function startGps(){
+      geo = { ref: { lat: items[0].lat, lng: items[0].lng }, fixes: [], sin: 0, cos: 0, headings: 0, floor: -1.4,
+        since: performance.now(), arc: false, spots: null, hintAt: 0, listAt: 0 };
+      startTracking();
+      if (lastFix && geo.since - lastFix.at < 5000) addFix(lastFix);
+      hint('Recherche de ta position…');
+    }
+
+    // Le sol détecté par la caméra, pour poser le bas des cadres dessus
+    function learnFloor(matrix){
+      const m = matrix.elements;
+      if (m[5] > 0.9 && m[13] > -2.2 && m[13] < -0.8) geo.floor += (m[13] - geo.floor) * 0.05;
+    }
+
+    function makeGpsBoards(){
+      video.pause();
+      gpsBoards = items.map(v => {
+        const el = Object.assign(document.createElement('video'), { crossOrigin: 'anonymous', muted: true, loop: true, playsInline: true, preload: 'none', src: v.url });
+        el.style.cssText = 'position:fixed;opacity:0;pointer-events:none;width:1px;height:1px;top:0;left:0;';
+        document.body.append(el);
+        const b = makeBoard(el, v);
+        b.visible = false;
+        scene.add(b);
+        return b;
+      });
+      hint('');
+      focusGps(current);
+    }
+
+    // Point de départ de la session AR, en mètres dans le repère géographique
+    function geoOrigin(sin, cos){
+      let e = 0, n = 0, w = 0;
+      for (const f of geo.fixes) {
+        e += f.w * (f.e - (f.x * cos - f.z * sin));
+        n += f.w * (f.n - (-f.z * cos - f.x * sin));
+        w += f.w;
+      }
+      return { e: e / w, n: n / w };
+    }
+
+    function updateGps(now, dt){
+      const cam = camera.getWorldPosition(new THREE.Vector3());
+      const waited = now - geo.since;
+      if (!gpsBoards.length) {
+        // La boussole peut se taire pendant l'AR : on prend alors sa dernière mesure, juste avant
+        if (!geo.headings && waited > 2000 && lastHeading && geo.since - lastHeading.at < 4000) addHeading(lastHeading.h);
+        const ready = geo.fixes.length && geo.headings && waited > 1500;
+        if (!ready && !gpsRefused && waited < 12000) return;
+        if (!ready) {
+          geo.arc = true;
+          toast((geo.fixes.length ? 'Boussole' : 'Position') + ' introuvable : vidéos placées devant toi.', 3500);
+        }
+        makeGpsBoards();
+      }
+
+      let at;
+      if (geo.arc) {
+        const step = Math.min(0.7, 5.2 / items.length), radius = Math.max(4, GAP_M / (2 * Math.sin(step / 2)));
+        at = i => { const a = (i - (items.length - 1) / 2) * step; return { x: radius * Math.sin(a), z: -radius * Math.cos(a) }; };
       } else {
-        window.addEventListener('deviceorientationabsolute', _onOrientation, true);
-        window.addEventListener('deviceorientation', _onOrientation, true);
+        const len = Math.hypot(geo.sin, geo.cos), sin = geo.sin / len, cos = geo.cos / len, o = geoOrigin(sin, cos);
+        geo.spots ??= spread(items.map(v => toMetres(geo.ref, v.lat, v.lng)),
+          { e: o.e + cam.x * cos - cam.z * sin, n: o.n - cam.z * cos - cam.x * sin });
+        at = i => {
+          const e = geo.spots[i].e - o.e, n = geo.spots[i].n - o.n;
+          return { x: e * cos - n * sin, z: -(n * cos + e * sin) };
+        };
       }
+
+      const ease = 1 - Math.exp(-dt * 0.8);   // les corrections du GPS glissent, sans saut
+      gpsBoards.forEach((b, i) => {
+        const u = b.userData, p = at(i);
+        if (u.spot) { u.spot.x += (p.x - u.spot.x) * ease; u.spot.z += (p.z - u.spot.z) * ease; }
+        else u.spot = p;
+        let dx = u.spot.x - cam.x, dz = u.spot.z - cam.z;
+        u.dist = Math.hypot(dx, dz);
+        // Jamais dans la vidéo : elle recule quand on arrive dessus
+        const k = u.dist < 1.6 ? 1.6 / Math.max(u.dist, 0.01) : 1;
+        if (u.dist < 0.01) dz = -0.01;
+        u.size = Math.min(2, Math.max(1, u.dist / 15));   // reste lisible de loin
+        b.position.set(cam.x + dx * k, geo.floor + BOARD_HALF_HEIGHT * u.size, cam.z + dz * k);
+        const seen = u.dist < SIGHT_M + (b.visible ? 10 : 0);
+        if (seen === b.visible) return;
+        b.visible = seen;
+        u.born = null;
+        if (seen) u.video.play().catch(() => {}); else u.video.pause();
+      });
+
+      if (now - geo.hintAt > 300) { geo.hintAt = now; guide(cam); }
+      if (now - geo.listAt > 3000) { geo.listAt = now; refresh(); }
     }
 
-    function _onOrientation(e){
-      if (e.webkitCompassHeading !== undefined && e.webkitCompassHeading !== null) {
-        compassHeading = e.webkitCompassHeading;
-      } else if (e.absolute && e.alpha !== null) {
-        compassHeading = (360 - e.alpha) % 360;
+    // Aucune vidéo dans l'image : indique où regarder ou marcher
+    function guide(cam){
+      const look = camera.getWorldDirection(new THREE.Vector3()), yaw = Math.atan2(look.x, -look.z);
+      let near = null;
+      for (const [i, b] of gpsBoards.entries()) {
+        const a = Math.atan2(b.position.x - cam.x, -(b.position.z - cam.z)) - yaw;
+        const turn = Math.atan2(Math.sin(a), Math.cos(a)) * 180 / Math.PI;
+        if (b.visible && Math.abs(turn) < 22) { hint(''); return; }
+        if (!near || b.userData.dist < near.dist) near = { i, turn, dist: b.userData.dist };
       }
-    }
-
-    function placeGps(){
-      if (!presenting()) return;
-      const place = at => {
-        if (!presenting()) return;
-        arStartHeading = compassHeading;
-        video.pause();
-        gpsBoards = items.map((v, i) => {
-          const el = Object.assign(document.createElement('video'), { crossOrigin: 'anonymous', muted: true, loop: true, playsInline: true, src: v.url });
-          el.style.cssText = 'position:fixed;opacity:0;pointer-events:none;width:1px;height:1px;top:0;left:0;';
-          document.body.append(el);
-          el.play().catch(() => {});
-          const b = makeBoard(el, v), p = at(v, i);
-          b.position.set(p.x, p.y, p.z);
-          b.userData.size = Math.max(0.7, Math.min(1, 8 / Math.max(p.dist, 8)));
-          scene.add(b);
-          return b;
-        });
-        focusGps(current);
-      };
-      const byGps = () => place(v => gpsToArXYZ(v.lat, v.lng));
-      if (userLat !== null) { byGps(); return; }
-      toast('Recherche de ta position…', 4000);
-      navigator.geolocation.getCurrentPosition(pos => {
-        userLat = pos.coords.latitude;
-        userLng = pos.coords.longitude;
-        byGps();
-      }, () => {
-        // Sans position : les vidéos sont placées en arc devant l'utilisateur
-        toast('Position introuvable : vidéos placées devant toi.', 3000);
-        const n = items.length, radius = Math.max(2.5, n * 0.6), span = Math.min(2.44, (n - 1) * 0.55);
-        place((v, i) => {
-          const a = n === 1 ? 0 : -span / 2 + span / (n - 1) * i;
-          return { x: radius * Math.sin(a), y: 1.3, z: -radius * Math.cos(a), dist: radius };
-        });
-      }, { enableHighAccuracy: true, timeout: 10000 });
+      const way = Math.abs(near.turn) < 22 ? 'droit devant' : Math.abs(near.turn) > 150 ? 'derrière toi'
+        : near.turn > 0 ? 'à droite ➜' : '⬅ à gauche';
+      hint(`${items[near.i].title || 'Vidéo'} · ${metres(near.dist)} · ${way}` + (near.dist > SIGHT_M ? '. Approche-toi pour la voir.' : ''));
     }
 
     // La vidéo choisie a le son, le titre et les j'aime ; les autres sont muettes
@@ -1314,7 +1438,7 @@
         const el = b.userData.video;
         el.muted = j !== i || volume <= 0.001;
         el.volume = volume;
-        el.play().catch(() => {});
+        if (b.visible) el.play().catch(() => {});
       });
       showSound();
       refresh();
@@ -1325,14 +1449,14 @@
       const ray = new THREE.Raycaster(from, camera.getWorldDirection(new THREE.Vector3()));
       let pick = -1, best = Infinity;
       gpsBoards.forEach((b, i) => {
-        const hit = ray.intersectObject(b.userData.screen)[0];
+        const hit = b.visible && ray.intersectObject(b.userData.screen)[0];
         if (hit && hit.distance < best) { best = hit.distance; pick = i; }
       });
       if (pick < 0) gpsBoards.forEach((b, i) => {
         const d = b.position.distanceTo(from);
-        if (d < best) { best = d; pick = i; }
+        if (b.visible && d < best) { best = d; pick = i; }
       });
-      focusGps(pick);
+      if (pick >= 0) focusGps(pick);
     }
 
     // ===== BOUCLE =====
@@ -1349,12 +1473,14 @@
           noHitFrames = 0;
           reticle.matrix.fromArray(hit.getPose(renderer.xr.getReferenceSpace()).transform.matrix);
           const s = 1 + Math.sin(t * 6) * .1;
+          if (geo) learnFloor(reticle.matrix);
           reticle.matrix.scale(new THREE.Vector3(s, s, s));
           if (!board && !gpsMode) hint("Touche l'écran pour poser la vidéo");
         } else if (++noHitFrames === 120 && !board && !gpsMode) {
           hint('Vise un sol bien éclairé, avec des détails');
         }
       }
+      if (geo) updateGps(performance.now(), dt);
       draw3d(t, dt);
       renderer.render(scene, camera);
     }
@@ -1381,7 +1507,7 @@
 
     function init(){
       scene = new THREE.Scene();
-      camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.01, 20);
+      camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 200);
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
       renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
       renderer.xr.enabled = true;
@@ -1404,6 +1530,7 @@
       showSound();
       readLink();
       resize();
+      if (gpsMode) startTracking();   // demande la position avant l'AR
       if (items.length) { show(0); completeFromServer(); }
       else { refresh(); loadNearby(); }
 
