@@ -3,11 +3,13 @@
 <head>
   <meta charset="utf-8" />
   <script>
-    // Ancien lien de partage : la vidéo se regarde dans l'app. Les liens ouverts par l'app contiennent « usernames ».
+    // Les vidéos se regardent seulement depuis l'app, dont les liens contiennent « usernames ».
+    // Accueil ou ancien lien de partage : invitation à installer l'app.
     (() => {
       const p = new URLSearchParams(location.search);
       const video = p.get('video') || (p.get('videos') || '').split(',')[0];
-      if (video && !p.has('usernames')) location.replace('partage.html?video=' + encodeURIComponent(video));
+      if (!video || !p.has('usernames'))
+        location.replace('partage.html' + (video ? '?video=' + encodeURIComponent(video) : ''));
     })();
   </script>
   <title>UrbainAR - WebXR AR</title>

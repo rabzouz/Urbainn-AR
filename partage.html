@@ -46,7 +46,7 @@
       <ol>
         <li>Touche « Installer l'application », puis ouvre le fichier téléchargé.</li>
         <li>Android peut demander d'autoriser l'installation depuis ton navigateur.</li>
-        <li>Reviens sur cette page et touche « J'ai déjà l'application » : la vidéo s'ouvre.</li>
+        <li>Reviens sur cette page et touche « J'ai déjà l'application » : <span id="fin">la vidéo s'ouvre</span>.</li>
       </ol>
     </div>
   </main>
@@ -66,15 +66,16 @@
 
     // Si l'app manque, Chrome revient ici : l'adresse de secours garde la vidéo
     const relier = (id) => {
-      const retour = encodeURIComponent(location.origin + location.pathname + '?id=' + id + '&absente=1');
-      $('ouvrir').href = 'intent://video?id=' + id +
+      const retour = encodeURIComponent(location.origin + location.pathname + '?' + (id && 'id=' + id + '&') + 'absente=1');
+      $('ouvrir').href = 'intent://video' + (id && '?id=' + id) +
         '#Intent;scheme=urbainar;package=com.example.urbainar;S.browser_fallback_url=' + retour + ';end';
       $('ouvrir').hidden = false;
     };
 
     if (params.has('absente'))
       $('accroche').textContent = "L'application n'est pas encore installée, ou elle est trop ancienne. Installe-la, puis reviens ici.";
-    if (!/Android/i.test(navigator.userAgent)) {
+    const android = /Android/i.test(navigator.userAgent);
+    if (!android) {
       $('android').hidden = true;
       $('accroche').textContent = "Cette vidéo se regarde dans l'application UrbainAR, disponible sur Android. Ouvre ce lien sur un téléphone Android pour l'installer.";
     }
@@ -86,6 +87,16 @@
     };
     (async () => {
       const id = params.get('id') || '', ancien = params.get('video') || '';
+      if (!id && !ancien) {   // accueil du site : aucune vidéo précise
+        document.title = 'UrbainAR';
+        $('titre').textContent = 'La ville, vue autrement';
+        $('auteur').textContent = 'Des vidéos AR autour de toi';
+        $('fin').textContent = "l'application s'ouvre";
+        if (!params.has('absente')) $('accroche').textContent = android
+          ? 'Installe UrbainAR pour voir les vidéos en réalité augmentée, là où elles ont été publiées.'
+          : "Les vidéos se regardent dans l'application UrbainAR, disponible sur Android. Ouvre cette page sur un téléphone Android pour l'installer.";
+        return relier('');
+      }
       let v;
       try {
         if (/^[A-Za-z0-9]{10,40}$/.test(id)) {
