@@ -42,42 +42,41 @@
 
     <div id="android">
       <a class="bouton principal" id="installer" href="https://github.com/rabzouz/Urbainn-AR/releases/latest/download/UrbainAR.apk">Installer l'application</a>
-      <a class="bouton second" id="ouvrir" href="#">J'ai déjà l'application</a>
+      <a class="bouton second" id="ouvrir" href="#" hidden>J'ai déjà l'application</a>
       <ol>
         <li>Touche « Installer l'application », puis ouvre le fichier téléchargé.</li>
         <li>Android peut demander d'autoriser l'installation depuis ton navigateur.</li>
         <li>Reviens sur cette page et touche « J'ai déjà l'application » : la vidéo s'ouvre.</li>
       </ol>
     </div>
-
-    <div id="autre" hidden>
-      <a class="bouton principal" id="web" href="https://webar.urbainar.com/">Regarder sur le site</a>
-    </div>
   </main>
   <script>
     const $ = (id) => document.getElementById(id);
-    const id = new URLSearchParams(location.search).get('id') || '';
-    const valide = /^[A-Za-z0-9]{10,40}$/.test(id);
-    const base = 'https://firestore.googleapis.com/v1/projects/urbainar/databases/(default)/documents/';
+    const params = new URLSearchParams(location.search);
+    const base = 'https://firestore.googleapis.com/v1/projects/urbainar/databases/(default)/documents';
     const media = 'https://tcsqjgoxeykqmsmqusna.supabase.co/storage/v1/object/public/';
-    const lire = async (chemin) => {
-      const r = await fetch(base + chemin);
+    // L'adresse de la vidéo n'est jamais demandée : elle se regarde seulement dans l'app
+    const CHAMPS = ['title', 'thumbnailUrl', 'ownerId', 'status', 'reportCount'];
+    const lire = async (chemin, options) => {
+      const r = await fetch(base + chemin, options);
       if (!r.ok) throw r.status;
-      const champs = (await r.json()).fields || {};
-      return Object.fromEntries(Object.entries(champs).map(([k, v]) => [k, Object.values(v)[0]]));
+      return r.json();
     };
+    const simple = (doc) => Object.fromEntries(Object.entries(doc.fields || {}).map(([k, v]) => [k, Object.values(v)[0]]));
 
     // Si l'app manque, Chrome revient ici : l'adresse de secours garde la vidéo
-    const retour = encodeURIComponent(location.origin + location.pathname + '?id=' + id + '&absente=1');
-    $('ouvrir').href = 'intent://video?id=' + (valide ? id : '') +
-      '#Intent;scheme=urbainar;package=com.example.urbainar;S.browser_fallback_url=' + retour + ';end';
-    if (new URLSearchParams(location.search).has('absente'))
-      $('accroche').textContent = "L'application n'est pas encore installée. Installe-la, puis reviens ici.";
+    const relier = (id) => {
+      const retour = encodeURIComponent(location.origin + location.pathname + '?id=' + id + '&absente=1');
+      $('ouvrir').href = 'intent://video?id=' + id +
+        '#Intent;scheme=urbainar;package=com.example.urbainar;S.browser_fallback_url=' + retour + ';end';
+      $('ouvrir').hidden = false;
+    };
 
+    if (params.has('absente'))
+      $('accroche').textContent = "L'application n'est pas encore installée, ou elle est trop ancienne. Installe-la, puis reviens ici.";
     if (!/Android/i.test(navigator.userAgent)) {
       $('android').hidden = true;
-      $('autre').hidden = false;
-      $('accroche').textContent = "L'application UrbainAR existe seulement sur Android. Ouvre ce lien sur un téléphone Android, ou regarde la vidéo sur le site.";
+      $('accroche').textContent = "Cette vidéo se regarde dans l'application UrbainAR, disponible sur Android. Ouvre ce lien sur un téléphone Android pour l'installer.";
     }
 
     const indisponible = () => {
@@ -86,17 +85,30 @@
       $('ouvrir').hidden = true;
     };
     (async () => {
-      if (!valide) return indisponible();
+      const id = params.get('id') || '', ancien = params.get('video') || '';
       let v;
-      try { v = await lire('videos/' + id); }
-      catch (e) { if (e === 403 || e === 404) indisponible(); return; }   // panne réseau : la page reste utilisable
+      try {
+        if (/^[A-Za-z0-9]{10,40}$/.test(id)) {
+          relier(id);
+          v = simple(await lire('/videos/' + id + '?' + CHAMPS.map(c => 'mask.fieldPaths=' + c).join('&')));
+        } else if (ancien.startsWith(media)) {   // ancien lien de partage : il ne contient que l'adresse
+          const egal = (champ, value) => ({ fieldFilter: { field: { fieldPath: champ }, op: 'EQUAL', value } });
+          const [r] = await lire(':runQuery', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ structuredQuery: {
+            from: [{ collectionId: 'videos' }], limit: 1,
+            select: { fields: CHAMPS.map(fieldPath => ({ fieldPath })) },
+            where: { compositeFilter: { op: 'AND', filters: [
+              egal('isPublic', { booleanValue: true }), egal('videoUrl', { stringValue: ancien })] } }
+          } }) });
+          if (!r?.document) return indisponible();
+          relier(r.document.name.split('/').pop());
+          v = simple(r.document);
+        } else return indisponible();
+      } catch (e) { if (e === 403 || e === 404) indisponible(); return; }   // panne réseau : la page reste utilisable
       if (v.status === 'rejected' || Number(v.reportCount) >= 5) return indisponible();
       if (v.title) { $('titre').textContent = v.title; document.title = v.title + ' · UrbainAR'; }
       if (String(v.thumbnailUrl).startsWith(media)) { $('image').src = v.thumbnailUrl; $('image').hidden = false; }
-      if (String(v.videoUrl).startsWith(media))
-        $('web').href = 'https://webar.urbainar.com/?' + new URLSearchParams({ video: v.videoUrl, title: v.title || '', lat: v.lat, lng: v.lng });
       try {
-        const p = await lire('profiles/' + encodeURIComponent(v.ownerId));
+        const p = simple(await lire('/profiles/' + encodeURIComponent(v.ownerId)));
         if (p.displayName) $('auteur').textContent = 'par ' + p.displayName;
       } catch { /* sans fiche publique, l'auteur n'est pas affiché */ }
     })();
