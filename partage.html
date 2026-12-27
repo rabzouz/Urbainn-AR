@@ -24,6 +24,9 @@
     .bouton { display: block; padding: 16px; border-radius: 18px; text-align: center; text-decoration: none; font-weight: 700; color: #fff; margin-top: 12px; }
     .principal { background: linear-gradient(90deg, #6a4df5, #a63fe6); }
     .second { background: #1b1630; border: 1px solid #4a3f7a; }
+    .dispo { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 18px 0 0; padding: 0; }
+    .dispo span { padding: 8px 14px; border-radius: 99px; font-size: .9rem; background: #1b1630; border: 1px solid #4a3f7a; }
+    .dispo .bientot { color: #b9b3d0; border-style: dashed; }
     .bouton:focus-visible { outline: 3px solid #22d3ee; outline-offset: 3px; }
     ol { margin: 22px 0 0; padding: 16px 18px 16px 38px; border-radius: 18px; background: #14111f; color: #cfcbe0; line-height: 1.55; }
     li + li { margin-top: 6px; }
@@ -49,6 +52,7 @@
         <li>Reviens sur cette page et touche « J'ai déjà l'application » : <span id="fin">la vidéo s'ouvre</span>.</li>
       </ol>
     </div>
+    <p class="dispo"><span>✓ Disponible sur Android</span><span class="bientot">Bientôt sur iPhone</span></p>
   </main>
   <script>
     const $ = (id) => document.getElementById(id);
@@ -75,9 +79,14 @@
     if (params.has('absente'))
       $('accroche').textContent = "L'application n'est pas encore installée, ou elle est trop ancienne. Installe-la, puis reviens ici.";
     const android = /Android/i.test(navigator.userAgent);
+    // Les iPad récents se présentent comme des Mac, mais avec un écran tactile
+    const apple = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+    const ailleurs = (debut) => debut + " seulement dans l'application UrbainAR. " + (apple
+      ? "Elle arrive bientôt sur iPhone et iPad. En attendant, ouvre ce lien sur un téléphone Android."
+      : "Ouvre ce lien sur un téléphone Android pour l'installer.");
     if (!android) {
       $('android').hidden = true;
-      $('accroche').textContent = "Cette vidéo se regarde dans l'application UrbainAR, disponible sur Android. Ouvre ce lien sur un téléphone Android pour l'installer.";
+      $('accroche').textContent = ailleurs("Cette vidéo se regarde");
     }
 
     const indisponible = () => {
@@ -94,7 +103,7 @@
         $('fin').textContent = "l'application s'ouvre";
         if (!params.has('absente')) $('accroche').textContent = android
           ? 'Installe UrbainAR pour voir les vidéos en réalité augmentée, là où elles ont été publiées.'
-          : "Les vidéos se regardent dans l'application UrbainAR, disponible sur Android. Ouvre cette page sur un téléphone Android pour l'installer.";
+          : ailleurs('Les vidéos se regardent');
         return relier('');
       }
       let v;

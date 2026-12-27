@@ -6,10 +6,19 @@
     // Les vidéos se regardent seulement depuis l'app, dont les liens contiennent « usernames ».
     // Accueil ou ancien lien de partage : invitation à installer l'app.
     (() => {
-      const p = new URLSearchParams(location.search);
+      let lien = location.search;
+      // L'adresse affichée ne contient plus la vidéo : la copier mène à l'invitation.
+      // Le lien reste dans cet onglet, pour recharger la page ou revenir en arrière.
+      try { if (!lien) lien = sessionStorage.getItem('urbainar_lien') || ''; } catch (_) {}
+      const p = new URLSearchParams(lien);
       const video = p.get('video') || (p.get('videos') || '').split(',')[0];
       if (!video || !p.has('usernames'))
-        location.replace('partage.html' + (video ? '?video=' + encodeURIComponent(video) : ''));
+        return location.replace('partage.html' + (video ? '?video=' + encodeURIComponent(video) : ''));
+      window.LIEN = lien;
+      try {
+        sessionStorage.setItem('urbainar_lien', lien);
+        history.replaceState(null, '', location.pathname);
+      } catch (_) { /* stockage bloqué : l'adresse complète reste, pour pouvoir recharger */ }
     })();
   </script>
   <title>UrbainAR - WebXR AR</title>
@@ -466,7 +475,7 @@
 
     // ===== VIDÉOS DU LIEN =====
     function readLink(){
-      const params = new URLSearchParams(location.search);
+      const params = new URLSearchParams(window.LIEN || '');
       const csv = k => (params.get(k) || '').split(',').map(s => s.trim());
       const num = s => { const n = parseFloat(s); return Number.isFinite(n) ? n : null; };
       const make = (url, o) => ({
